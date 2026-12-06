@@ -148,7 +148,7 @@ function getWorker(){
   workerP=(window.Tesseract?Promise.resolve():loadScript('ocr/tesseract.min.js')).then(function(){
     return Tesseract.createWorker('eng',1,{
       workerPath:abs('ocr/worker.min.js'),corePath:abs('ocr'),langPath:abs('ocr'),
-      workerBlobURL:false,cacheMethod:'none',gzip:true,
+      workerBlobURL:false,cacheMethod:'none',gzip:false,
       logger:function(m){if(onProg)onProg(m)}
     });
   }).then(function(w){worker=w;return w}).catch(function(e){workerP=null;throw e});
@@ -191,27 +191,39 @@ function prep(blob){
 function tidy(t){
   return t.replace(/\r/g,'').replace(/[ \t]+\n/g,'\n').replace(/\n{3,}/g,'\n\n').trim();
 }
-function busy(msg,sub){
+function busy(msg,sub,onCancel){
   var d=document.createElement('div');d.className='busy';
-  d.innerHTML='<div class="spin"></div><p></p><div class="bar2"><i></i></div><small></small>';
+  d.innerHTML='<div class="spin"></div><p></p><div class="bar2"><i></i></div><small></small><small class="el"></small><button class="textbtn" id="cx">Cancel</button>';
   d.querySelector('p').textContent=msg;d.querySelector('small').textContent=sub||'';
   document.body.appendChild(d);
-  return {set:function(m,pct){d.querySelector('p').textContent=m;if(pct!=null)d.querySelector('i').style.width=Math.round(pct*100)+'%'},done:function(){onProg=null;d.remove()}};
+  var t0=Date.now(),iv=setInterval(function(){d.querySelector('.el').textContent=Math.round((Date.now()-t0)/1000)+'s'},1000);
+  function done(){clearInterval(iv);onProg=null;d.remove()}
+  d.querySelector('#cx').onclick=function(){done();if(onCancel)onCancel()};
+  return {set:function(m,pct){d.querySelector('p').textContent=m;if(pct!=null)d.querySelector('i').style.width=Math.round(pct*100)+'%'},done:done};
 }
 var STAT={'loading tesseract core':'Loading text reader…','initializing tesseract':'Starting text reader…','loading language traineddata':'Loading language data…','initializing api':'Almost ready…','recognizing text':'Reading text…'};
 function processBlob(blob){
   if(!blob)return;
-  var b=busy('Preparing photo…','Works offline. The first scan is slower while the reader loads.');
+  var dead=false,last='starting',tm;
+  function kill(){dead=true;clearTimeout(tm);try{if(worker)worker.terminate()}catch(e){}worker=null;workerP=null}
+  var b=busy('Preparing photo…','Works offline. The first scan is slower while the reader loads.',function(){kill();toast('Scan cancelled')});
   onProg=function(m){
-    var lbl=STAT[m.status]||'Working…',pct=m.progress||0;
-    b.set(lbl+(m.status==='recognizing text'?' '+Math.round(pct*100)+'%':''),pct);
+    last=STAT[m.status]||m.status||last;
+    var pct=m.progress||0;
+    b.set((STAT[m.status]||'Working…')+(m.status==='recognizing text'?' '+Math.round(pct*100)+'%':''),pct);
   };
+  tm=setTimeout(function(){
+    if(dead)return;kill();b.done();
+    toast('Scan timed out at: '+last+'. Close and reopen the app, then try again.',8000);
+  },120000);
   var warm=getWorker();
   Promise.all([prep(blob),warm]).then(function(v){
+    if(dead)return;
     b.set('Reading text… 0%',0);
     return v[1].recognize(v[0]);
   }).then(function(r){
-    b.done();
+    if(dead)return;
+    clearTimeout(tm);b.done();
     var text=tidy(r&&r.data&&r.data.text||'');
     if(text.length<2){toast('No text found. Try a clearer, well-lit photo.',4500);return}
     var n={id:Date.now().toString(36),text:text,t:Date.now()};
@@ -219,7 +231,8 @@ function processBlob(blob){
     toast('Saved as a new note');
     go('note-'+n.id);
   }).catch(function(e){
-    b.done();toast('Scan failed: '+String(e&&e.message||e).slice(0,100),6000);
+    if(dead)return;
+    clearTimeout(tm);b.done();toast('Scan failed: '+String(e&&e.message||e).slice(0,100),8000);
   });
 }
 function runScan(source){
