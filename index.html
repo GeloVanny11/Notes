@@ -149,20 +149,26 @@ function getWorker(){
     return Tesseract.createWorker('eng',1,{
       workerPath:abs('ocr/worker.min.js'),corePath:abs('ocr'),langPath:abs('ocr'),
       workerBlobURL:false,cacheMethod:'none',gzip:true,
-      logger:function(m){if(onProg&&m.status==='recognizing text')onProg(m.progress)}
+      logger:function(m){if(onProg)onProg(m)}
     });
   }).then(function(w){worker=w;return w}).catch(function(e){workerP=null;throw e});
   return workerP;
 }
-function toast(msg){
+function toast(msg,ms){
   var t=document.createElement('div');t.className='toast';t.textContent=msg;document.body.appendChild(t);
-  setTimeout(function(){t.remove()},3200);
+  setTimeout(function(){t.remove()},ms||3200);
+}
+function cap(){return window.Capacitor}
+function native(){var c=cap();return !!(c&&c.isNativePlatform&&c.isNativePlatform()&&c.Plugins)}
+function photoToBlob(r){
+  var u=r&&(r.webPath||r.dataUrl);
+  if(!u)return Promise.resolve(null);
+  return fetch(u).then(function(x){return x.blob()});
 }
 function pickPhoto(source){
-  var cap=window.Capacitor,cam=cap&&cap.Plugins&&cap.Plugins.Camera;
-  if(cam&&cap.isNativePlatform&&cap.isNativePlatform()){
-    return cam.getPhoto({quality:90,allowEditing:false,correctOrientation:true,resultType:'dataUrl',source:source==='camera'?'CAMERA':'PHOTOS'})
-      .then(function(r){return r&&r.dataUrl?fetch(r.dataUrl).then(function(x){return x.blob()}):null})
+  if(native()&&cap().Plugins.Camera){
+    return cap().Plugins.Camera.getPhoto({quality:90,allowEditing:false,correctOrientation:true,width:1600,height:1600,resultType:'uri',source:source==='camera'?'CAMERA':'PHOTOS'})
+      .then(photoToBlob)
       .catch(function(e){var m=String(e&&e.message||e).toLowerCase();if(m.indexOf('cancel')>-1||m.indexOf('no image')>-1)return null;throw e});
   }
   return new Promise(function(ok){
@@ -175,7 +181,7 @@ function pickPhoto(source){
 }
 function prep(blob){
   return createImageBitmap(blob).then(function(bm){
-    var M=2000,k=Math.min(1,M/Math.max(bm.width,bm.height)),w=Math.round(bm.width*k),h=Math.round(bm.height*k);
+    var M=1600,k=Math.min(1,M/Math.max(bm.width,bm.height)),w=Math.round(bm.width*k),h=Math.round(bm.height*k);
     var c=document.createElement('canvas');c.width=w;c.height=h;
     var x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,w,h);x.drawImage(bm,0,0,w,h);
     if(bm.close)bm.close();
@@ -192,29 +198,44 @@ function busy(msg,sub){
   document.body.appendChild(d);
   return {set:function(m,pct){d.querySelector('p').textContent=m;if(pct!=null)d.querySelector('i').style.width=Math.round(pct*100)+'%'},done:function(){onProg=null;d.remove()}};
 }
+var STAT={'loading tesseract core':'Loading text reader…','initializing tesseract':'Starting text reader…','loading language traineddata':'Loading language data…','initializing api':'Almost ready…','recognizing text':'Reading text…'};
+function processBlob(blob){
+  if(!blob)return;
+  var b=busy('Preparing photo…','Works offline. The first scan is slower while the reader loads.');
+  onProg=function(m){
+    var lbl=STAT[m.status]||'Working…',pct=m.progress||0;
+    b.set(lbl+(m.status==='recognizing text'?' '+Math.round(pct*100)+'%':''),pct);
+  };
+  var warm=getWorker();
+  Promise.all([prep(blob),warm]).then(function(v){
+    b.set('Reading text… 0%',0);
+    return v[1].recognize(v[0]);
+  }).then(function(r){
+    b.done();
+    var text=tidy(r&&r.data&&r.data.text||'');
+    if(text.length<2){toast('No text found. Try a clearer, well-lit photo.',4500);return}
+    var n={id:Date.now().toString(36),text:text,t:Date.now()};
+    notes.push(n);sv('notes',notes);
+    toast('Saved as a new note');
+    go('note-'+n.id);
+  }).catch(function(e){
+    b.done();toast('Scan failed: '+String(e&&e.message||e).slice(0,100),6000);
+  });
+}
 function runScan(source){
-  pickPhoto(source).then(function(blob){
-    if(!blob)return;
-    var b=busy('Preparing photo…','Works offline. Nothing leaves your phone.');
-    prep(blob).then(function(canvas){
-      b.set('Loading text reader…');
-      return getWorker().then(function(w){
-        b.set('Reading text… 0%',0);
-        onProg=function(p){b.set('Reading text… '+Math.round(p*100)+'%',p)};
-        return w.recognize(canvas);
-      });
-    }).then(function(r){
-      b.done();
-      var text=tidy(r&&r.data&&r.data.text||'');
-      if(text.length<2){toast('No text found. Try a clearer, well-lit photo.');return}
-      var n={id:Date.now().toString(36),text:text,t:Date.now()};
-      notes.push(n);sv('notes',notes);
-      toast('Saved as a new note');
-      go('note-'+n.id);
-    }).catch(function(e){
-      b.done();toast('Scan failed: '+String(e&&e.message||e).slice(0,80));
+  if(source==='photos')getWorker().catch(function(){});
+  pickPhoto(source).then(processBlob).catch(function(e){toast('Camera error: '+String(e&&e.message||e).slice(0,100),6000)});
+}
+/* If Android closed the app while the camera was open, the photo is delivered here after restart */
+function watchRestore(){
+  try{
+    var A=native()&&cap().Plugins.App;
+    if(!A||!A.addListener)return;
+    A.addListener('appRestoredResult',function(d){
+      if(!d||d.pluginId!=='Camera'||!d.success)return;
+      photoToBlob(d.data).then(processBlob).catch(function(e){toast('Camera error: '+String(e&&e.message||e).slice(0,100),6000)});
     });
-  }).catch(function(e){toast('Camera error: '+String(e&&e.message||e).slice(0,80))});
+  }catch(e){}
 }
 function scanFlow(){
   var sc=document.createElement('div');sc.className='scrim';
@@ -358,7 +379,7 @@ document.addEventListener('pointerdown',function(e){
   b.appendChild(p);setTimeout(function(){p.remove()},600);
 });
 window.addEventListener('hashchange',route);
-applyTheme();route();
+applyTheme();route();watchRestore();
 })();
 </script>
 </body>
